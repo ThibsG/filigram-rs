@@ -101,7 +101,7 @@ pub fn spread_watermark<P: AsRef<Path> + std::fmt::Debug + Sync>(
             // Progress update
             if let Some(progress) = progress {
                 let c = counter.fetch_add(1, Ordering::Relaxed);
-                if nb_entries < 1000 || c % 100 == 0 {
+                if nb_entries < 1000 || c.is_multiple_of(100) {
                     progress.set_position(c);
                 }
             }
