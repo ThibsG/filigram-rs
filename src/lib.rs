@@ -182,7 +182,9 @@ fn recopy_metadata<P: AsRef<Path> + ?Sized + std::fmt::Debug>(
 #[cfg(test)]
 mod tests {
     use super::recopy_metadata;
+    use image::GenericImageView;
     use img_parts::jpeg::Jpeg;
+    use img_parts::webp::WebP;
     use img_parts::ImageEXIF;
 
     #[test]
@@ -222,6 +224,32 @@ mod tests {
         // comment added on Windows (Exif field `winxp-comments`)
         let comment = b"B\0A\0T\0A\0I\0L\0L\0O\0N\0 \0A\0I\0R\0 \x001\x002\0.\x001\x001\08\0 \0S\0E\0C\0T\0E\0U\0R\0 \0A\0I\0R\0 \x005\x001\0 \0C\0U\0I\0V\0R\0E\0 \0\xe0\0 \0p\0r\0i\0o\0r\0i\0 \0m\0a\0i\0s\0 \0n\0o\0n\0 \0d\0o\0r\0\xe9\0\0\0";
         assert!(exif.ends_with(comment));
+        std::fs::remove_file(work).unwrap();
+    }
+
+    /// `image` saves WebP as lossless (VP8L): img-parts 0.3 panicked when adding Exif to it.
+    #[test]
+    fn test_exif_write_lossless_webp() {
+        let input = "data/exif/test_lossless_input.webp";
+        let work = "data/exif/test_lossless_output.webp";
+        let img = image::RgbImage::from_pixel(64, 48, image::Rgb([200, 80, 30]));
+        img.save(input).unwrap();
+        img.save(work).unwrap();
+
+        // source image carrying Exif, like the original files
+        let jpg = Jpeg::from_bytes(std::fs::read("data/exif/comments.jpg").unwrap().into()).unwrap();
+        let exif = jpg.exif().unwrap();
+        let mut webp = WebP::from_bytes(std::fs::read(input).unwrap().into()).unwrap();
+        webp.set_exif(Some(exif.clone()));
+        webp.encoder().write_to(std::fs::File::create(input).unwrap()).unwrap();
+
+        recopy_metadata(input, work).unwrap();
+
+        let output = WebP::from_bytes(std::fs::read(work).unwrap().into()).unwrap();
+        assert_eq!(output.exif(), Some(exif));
+        assert_eq!(output.dimensions(), Some((64, 48)));
+        assert_eq!(image::open(work).unwrap().dimensions(), (64, 48));
+        std::fs::remove_file(input).unwrap();
         std::fs::remove_file(work).unwrap();
     }
 }
