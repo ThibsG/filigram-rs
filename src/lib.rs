@@ -4,8 +4,11 @@ use img_parts::{jpeg::Jpeg, png::Png};
 use img_parts::{ImageEXIF, ImageICC};
 use log::{debug, error};
 use rayon::prelude::*;
-use std::fs::OpenOptions;
-use std::{fs, path::Path};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use walkdir::WalkDir;
 
 pub mod config;
@@ -17,7 +20,20 @@ pub use graphics::{create_watermark_image, overlay_watermark};
 pub use indicatif;
 pub use rules::Rules;
 
+use image::RgbaImage;
 use indicatif::ProgressBar;
+
+/// A file that could not be (fully) processed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Failure {
+    /// Path relative to the input folder
+    pub path: PathBuf,
+    /// Error or panic message
+    pub error: String,
+    /// The watermarked image was written, only its metadata are missing.
+    /// Otherwise the file is absent from the output folder.
+    pub written: bool,
+}
 
 /// Apply recursively a watermark.
 ///
@@ -27,13 +43,16 @@ use indicatif::ProgressBar;
 /// The progression is reported through a given `ProgressBar` struct.
 ///
 /// The processing is multithreaded thanks to `rayon` crate
+///
+/// A file in error, even if a decoding library panics on it, doesn't stop
+/// the processing of the others: it is part of the returned failures.
 pub fn spread_watermark<P: AsRef<Path> + std::fmt::Debug + Sync>(
     folder: &P,
     target_dir: &P,
     cfg: &Config,
     rules: &Rules,
     progress: Option<&ProgressBar>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<Failure>, Box<dyn std::error::Error>> {
     if !folder.as_ref().is_dir() {
         return Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -73,30 +92,26 @@ pub fn spread_watermark<P: AsRef<Path> + std::fmt::Debug + Sync>(
     }
 
     // handle files
-    entries
+    let mut failures = entries
         .into_par_iter()
         .filter(|entry| !entry.path().is_dir())
-        .for_each(|entry| {
+        .filter_map(|entry| {
             let path = entry.path();
             debug!("entry: {path:?}");
 
             let relative_path = path.strip_prefix(folder).expect("can't strip prefix");
             let target_path = target_dir.as_ref().join(relative_path);
 
-            if rules.is_file_qualified(&path) {
-                debug!("watermarking {path:?}");
-
-                if let Err(e) = overlay_watermark(path, &target_path, &watermark_img) {
-                    error!("Error watermarking: {:?} - {}", path, e.to_string());
-                } else {
-                    recopy_metadata(&path, &target_path.as_path())
-                        .expect("cannot recopy properties");
-                }
-            } else {
-                debug!("copying {path:?}");
-
-                fs::copy(path, target_path).expect("error copying a file");
-            }
+            let failure = process_file(path, &target_path, &watermark_img, rules)
+                .err()
+                .map(|(error, written)| {
+                    error!("Error processing {path:?} - {error}");
+                    Failure {
+                        path: relative_path.to_path_buf(),
+                        error,
+                        written,
+                    }
+                });
 
             // Progress update
             if let Some(progress) = progress {
@@ -105,9 +120,58 @@ pub fn spread_watermark<P: AsRef<Path> + std::fmt::Debug + Sync>(
                     progress.set_position(c);
                 }
             }
-        });
 
-    Ok(())
+            failure
+        })
+        .collect::<Vec<_>>();
+    failures.sort_by(|a, b| a.path.cmp(&b.path));
+
+    Ok(failures)
+}
+
+/// Watermark or copy a single file.
+///
+/// The error holds a message, and whether the target file is usable anyway.
+fn process_file(
+    path: &Path,
+    target_path: &Path,
+    watermark_img: &RgbaImage,
+    rules: &Rules,
+) -> Result<(), (String, bool)> {
+    let written = catch_panic(|| {
+        if rules.is_file_qualified(&path) {
+            debug!("watermarking {path:?}");
+            overlay_watermark(path, target_path, watermark_img)?;
+            Ok(true)
+        } else {
+            debug!("copying {path:?}");
+            fs::copy(path, target_path)?;
+            Ok(false)
+        }
+    });
+
+    match written {
+        Ok(true) => catch_panic(|| recopy_metadata(path, target_path))
+            .map_err(|e| (format!("metadata not recopied: {e}"), true)),
+        Ok(false) => Ok(()),
+        Err(e) => {
+            // don't leave a truncated file behind
+            fs::remove_file(target_path).ok();
+            Err((e, false))
+        }
+    }
+}
+
+/// Run `f`, turning its error or its panic into a message.
+fn catch_panic<T>(f: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>) -> Result<T, String> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(panic) => Err(panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "unknown panic".to_string())),
+    }
 }
 
 // Recopy file's metadata from original file (`from`) to watermarked one (`to`)
@@ -115,73 +179,71 @@ fn recopy_metadata<P: AsRef<Path> + ?Sized + std::fmt::Debug>(
     from: &P,
     to: &P,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let input = fs::read(from).expect("cannot read image");
-    let output = fs::read(to).expect("cannot read target image");
+    let input = fs::read(from)?;
+    let output = fs::read(to)?;
 
-    match from
+    let bytes = match from
         .as_ref()
         .extension()
-        .unwrap()
+        .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase()
         .as_str()
     {
         "png" => {
-            let input_png = Png::from_bytes(input.into()).expect("unable to get as png");
-
-            let mut output_png = Png::from_bytes(output.into()).expect("unable to get as png");
+            let input_png = Png::from_bytes(input.into())?;
+            let mut output_png = Png::from_bytes(output.into())?;
             output_png.set_exif(input_png.exif());
             output_png.set_icc_profile(input_png.icc_profile());
-
-            let output_file = OpenOptions::new()
-                .write(true)
-                .open(to)
-                .expect("unable to open png as File");
-            output_png
-                .encoder()
-                .write_to(&output_file)
-                .expect("cannot write to output png file");
+            output_png.encoder().bytes()
         }
         "jpg" | "jpeg" => {
-            let input_jpg = Jpeg::from_bytes(input.into()).expect("unable to get as jpeg");
-
-            let mut output_jpg = Jpeg::from_bytes(output.into()).expect("unable to get as jpeg");
+            let input_jpg = Jpeg::from_bytes(input.into())?;
+            let mut output_jpg = Jpeg::from_bytes(output.into())?;
             output_jpg.set_exif(input_jpg.exif());
             output_jpg.set_icc_profile(input_jpg.icc_profile());
-
-            let output_file = OpenOptions::new()
-                .write(true)
-                .open(to)
-                .expect("unable to open jpeg as File");
-            output_jpg
-                .encoder()
-                .write_to(&output_file)
-                .expect("cannot write to output jpg file");
+            keep_metadata_position(&mut output_jpg);
+            output_jpg.encoder().bytes()
         }
         "webp" => {
-            let input_webp = WebP::from_bytes(input.into()).expect("unable to get as webp");
-
-            let mut output_webp = WebP::from_bytes(output.into()).expect("unable to get as webp");
+            let input_webp = WebP::from_bytes(input.into())?;
+            let mut output_webp = WebP::from_bytes(output.into())?;
             output_webp.set_exif(input_webp.exif());
             output_webp.set_icc_profile(input_webp.icc_profile());
-
-            let output_file = OpenOptions::new()
-                .write(true)
-                .open(to)
-                .expect("unable to open webp as File");
-            output_webp
-                .encoder()
-                .write_to(&output_file)
-                .expect("cannot write to output webp file");
+            output_webp.encoder().bytes()
         }
-        other => error!("Extension ({other}) not supported to get Exif metadata: {from:?}"),
-    }
+        other => {
+            debug!("Extension ({other}) has no metadata to recopy: {from:?}");
+            return Ok(());
+        }
+    };
+
+    // the target is only touched once everything above succeeded
+    fs::write(to, bytes)?;
     Ok(())
+}
+
+/// Puts metadata where img-parts 0.3 did: after the third segment, ICC profile first.
+///
+/// Files are compared by hash with the ones already online: metadata at another
+/// place, even if identical, would mean uploading most of the website again.
+fn keep_metadata_position(jpg: &mut Jpeg) {
+    let segments = std::mem::take(jpg.segments_mut());
+    let (icc, others): (Vec<_>, Vec<_>) = segments
+        .into_iter()
+        .partition(|s| s.contents().starts_with(b"ICC_PROFILE\0"));
+    let (exif, mut others): (Vec<_>, Vec<_>) = others
+        .into_iter()
+        .partition(|s| s.contents().starts_with(b"Exif\0\0"));
+
+    let position = others.len().min(3);
+    others.splice(position..position, icc.into_iter().chain(exif));
+    *jpg.segments_mut() = others;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::recopy_metadata;
+    use super::{catch_panic, recopy_metadata, spread_watermark, Config, Rules};
     use image::GenericImageView;
     use img_parts::jpeg::Jpeg;
     use img_parts::webp::WebP;
@@ -227,6 +289,23 @@ mod tests {
         std::fs::remove_file(work).unwrap();
     }
 
+    #[test]
+    fn test_exif_position() {
+        let dir = std::env::temp_dir().join(format!("filigram-exif-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("work.jpg");
+        image::RgbImage::new(8, 8).save(&work).unwrap();
+        recopy_metadata(std::path::Path::new("data/exif/comments.jpg"), &work).unwrap();
+
+        let jpg = Jpeg::from_bytes(std::fs::read(&work).unwrap().into()).unwrap();
+        let position = jpg
+            .segments()
+            .iter()
+            .position(|s| s.contents().starts_with(b"Exif\0\0"));
+        assert_eq!(position, Some(3));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// `image` saves WebP as lossless (VP8L): img-parts 0.3 panicked when adding Exif to it.
     #[test]
     fn test_exif_write_lossless_webp() {
@@ -237,11 +316,14 @@ mod tests {
         img.save(work).unwrap();
 
         // source image carrying Exif, like the original files
-        let jpg = Jpeg::from_bytes(std::fs::read("data/exif/comments.jpg").unwrap().into()).unwrap();
+        let jpg =
+            Jpeg::from_bytes(std::fs::read("data/exif/comments.jpg").unwrap().into()).unwrap();
         let exif = jpg.exif().unwrap();
         let mut webp = WebP::from_bytes(std::fs::read(input).unwrap().into()).unwrap();
         webp.set_exif(Some(exif.clone()));
-        webp.encoder().write_to(std::fs::File::create(input).unwrap()).unwrap();
+        webp.encoder()
+            .write_to(std::fs::File::create(input).unwrap())
+            .unwrap();
 
         recopy_metadata(input, work).unwrap();
 
@@ -251,5 +333,42 @@ mod tests {
         assert_eq!(image::open(work).unwrap().dimensions(), (64, 48));
         std::fs::remove_file(input).unwrap();
         std::fs::remove_file(work).unwrap();
+    }
+
+    #[test]
+    fn test_failures_do_not_stop_processing() {
+        let dir = std::env::temp_dir().join(format!("filigram-failures-{}", std::process::id()));
+        let (input, output) = (dir.join("in"), dir.join("out"));
+        std::fs::create_dir_all(input.join("sub")).unwrap();
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::copy("data/exif/comments.jpg", input.join("good.jpg")).unwrap();
+        std::fs::write(input.join("notes.txt"), "hello").unwrap();
+        std::fs::write(input.join("sub/broken.jpg"), "not a jpeg").unwrap();
+
+        let rules = Rules {
+            excluded_dirs: vec![],
+            excluded_files: vec![],
+            authorized_extensions: vec!["jpg".to_string()],
+        };
+        let failures = spread_watermark(&input, &output, &Config::default(), &rules, None).unwrap();
+
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].path, std::path::Path::new("sub/broken.jpg"));
+        assert!(!failures[0].written);
+        assert!(output.join("good.jpg").exists());
+        assert!(output.join("notes.txt").exists());
+        assert!(!output.join("sub/broken.jpg").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_catch_panic() {
+        let error = catch_panic(|| Ok("x".parse::<u8>().unwrap())).unwrap_err();
+        assert!(error.contains("InvalidDigit"), "{error}");
+        assert_eq!(
+            catch_panic(|| Err::<(), _>("oops".into())).unwrap_err(),
+            "oops"
+        );
+        assert_eq!(catch_panic(|| Ok(1)), Ok(1));
     }
 }

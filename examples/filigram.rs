@@ -49,9 +49,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     progress.enable_steady_tick(Duration::from_millis(250));
 
     // start the watermarking parallelized process
-    spread_watermark(&input, &target_dir, &cfg, &rules, Some(&progress))?;
+    let failures = spread_watermark(&input, &target_dir, &cfg, &rules, Some(&progress))?;
 
     progress.finish();
+
+    for failure in &failures {
+        warn!("{:?}: {}", failure.path, failure.error);
+    }
 
     let nb_images = WalkDir::new(input)
         .into_iter()
