@@ -22,7 +22,7 @@ Watermarking process:
 This library is compatible with:
 - Linux (x86_64-unknown-linux-gnu)
 - Windows (x86_64-pc-windows-gnu)
-- WASI (wasm32-wasi)
+- WASI (wasm32-wasip1)
 
 ## Build the library
 
@@ -43,7 +43,7 @@ On Ubuntu, run `sudo apt-get install mingw-w64`
 For WASI:
 
 ```console
-cargo build --release --target wasm32-wasi
+cargo build --release --target wasm32-wasip1
 ```
 
 ## Run the example
